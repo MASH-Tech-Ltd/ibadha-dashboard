@@ -2,9 +2,28 @@ import { NextRequest, NextResponse } from "next/server";
 
 const REFRESH_COOKIE = "_ibadah_admin_r_tkn";
 const EXPIRY_COOKIE = "_ibadah_admin_exp";
+const CANONICAL_HOST = "www.ibadahapp.org";
 
 export function middleware(req: NextRequest) {
-  const { pathname } = req.nextUrl;
+  const { pathname, search } = req.nextUrl;
+
+  const rawHost =
+    req.headers.get("x-forwarded-host") || req.headers.get("host") || "";
+  const hostname = rawHost.split(":")[0]?.toLowerCase() || "";
+  const proto =
+    req.headers.get("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase() ||
+    req.nextUrl.protocol.replace(":", "");
+
+  // Always enforce https://www.ibadahapp.org in production (apex -> www, http -> https)
+  if (
+    hostname === "ibadahapp.org" ||
+    (hostname === CANONICAL_HOST && proto !== "https")
+  ) {
+    const redirectUrl = new URL(
+      `https://${CANONICAL_HOST}${pathname}${search}`,
+    );
+    return NextResponse.redirect(redirectUrl, 308);
+  }
 
   if (pathname.startsWith("/dashboard")) {
     const accessCookie = req.cookies.get("_ibadah_admin_x_tkn")?.value;
@@ -28,5 +47,5 @@ export function middleware(req: NextRequest) {
 }
 
 export const config = {
-  matcher: ["/dashboard/:path*"],
+  matcher: ["/((?!_next/static|_next/image|favicon.ico|images/).*)"],
 };

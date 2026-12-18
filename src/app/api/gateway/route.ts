@@ -9,9 +9,11 @@ const cleanEnv = (val?: string) => (val ? val.split("#")[0].trim() : "");
 
 const BACKEND_BASE =
   cleanEnv(process.env.BACKEND_INTERNAL_URL).replace(/\/$/, "") ||
-  "http://localhost:5000";
+  "http://127.0.0.1:5000";
 
 const BACKEND_API = `${BACKEND_BASE}/api/v1`;
+
+const ALLOWED_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE"]);
 
 const clearAuthCookies = (res: NextResponse, isProd: boolean) => {
   const clearOpts = {
@@ -26,16 +28,83 @@ const clearAuthCookies = (res: NextResponse, isProd: boolean) => {
   res.cookies.set(EXPIRY_COOKIE, "", clearOpts);
 };
 
-async function handleProxy(req: NextRequest) {
+const decodeOp = (rawOp: string): { method: string; pathAndQuery: string } | null => {
+  try {
+    const normalized = rawOp.replace(/-/g, "+").replace(/_/g, "/");
+    const jsonStr = Buffer.from(normalized, "base64").toString("utf8");
+    const parsed = JSON.parse(jsonStr) as { m?: string; p?: string };
+    const method = String(parsed.m || "GET").toUpperCase();
+    const pathAndQuery = String(parsed.p || "").trim();
+
+    if (!ALLOWED_METHODS.has(method) || !pathAndQuery.startsWith("/")) {
+      return null;
+    }
+    if (pathAndQuery.startsWith("//") || pathAndQuery.includes("://")) {
+      return null;
+    }
+    return { method, pathAndQuery };
+  } catch {
+    return null;
+  }
+};
+
+export async function POST(req: NextRequest) {
   const isProd = process.env.NODE_ENV === "production";
 
   try {
-    const path = req.nextUrl.pathname.replace(/^\/api\//, "");
-    const targetUrl = new URL(`${BACKEND_API}/${path}${req.nextUrl.search}`);
+    const contentType = req.headers.get("content-type") || "";
+    const isMultipart = contentType.includes("multipart/form-data");
 
-    const headers = new Headers(req.headers);
-    headers.delete("host");
-    headers.delete("content-length");
+    let opToken = req.headers.get("x-ibadah-op") || "";
+    let jsonPayload: unknown = undefined;
+    let rawBody: ArrayBuffer | undefined = undefined;
+
+    if (isMultipart) {
+      rawBody = await req.arrayBuffer();
+    } else {
+      const rawText = await req.text();
+      if (rawText) {
+        try {
+          const parsedBody = JSON.parse(rawText) as {
+            op?: string;
+            payload?: unknown;
+          };
+          if (!opToken && typeof parsedBody.op === "string") {
+            opToken = parsedBody.op;
+          }
+          jsonPayload = parsedBody.payload;
+        } catch {
+          return NextResponse.json(
+            { success: false, message: "Invalid gateway request", errorCode: "BAD_REQUEST" },
+            { status: 400 },
+          );
+        }
+      }
+    }
+
+    const decoded = decodeOp(opToken);
+    if (!decoded) {
+      return NextResponse.json(
+        { success: false, message: "Invalid operation", errorCode: "BAD_REQUEST" },
+        { status: 400 },
+      );
+    }
+
+    const { method, pathAndQuery } = decoded;
+    const pathOnly = pathAndQuery.split("?")[0].replace(/^\/+/, "");
+    const targetUrl = new URL(`${BACKEND_API}${pathAndQuery}`);
+
+    const headers = new Headers();
+    if (isMultipart && contentType) {
+      headers.set("Content-Type", contentType);
+    } else if (method !== "GET" && method !== "HEAD") {
+      headers.set("Content-Type", "application/json");
+    }
+
+    const userAgent = req.headers.get("user-agent");
+    if (userAgent) headers.set("user-agent", userAgent);
+    const forwardedFor = req.headers.get("x-forwarded-for");
+    if (forwardedFor) headers.set("x-forwarded-for", forwardedFor);
 
     const cookieMap = new Map<string, string>();
     (req.headers.get("cookie") || "").split(/;\s*/).forEach((c) => {
@@ -49,10 +118,10 @@ async function handleProxy(req: NextRequest) {
     const sessionExp = Number(cookieMap.get(EXPIRY_COOKIE) || 0);
 
     const isPublicAuth =
-      path === "auth/login" ||
-      path === "auth/forgot-password" ||
-      path === "auth/verify-reset-otp" ||
-      path.startsWith("auth/reset-password");
+      pathOnly === "auth/login" ||
+      pathOnly === "auth/forgot-password" ||
+      pathOnly === "auth/verify-reset-otp" ||
+      pathOnly.startsWith("auth/reset-password");
 
     // Enforce strict 3-day session deadline on protected & refresh calls
     if (!isPublicAuth && sessionExp > 0 && Date.now() > sessionExp) {
@@ -68,25 +137,23 @@ async function handleProxy(req: NextRequest) {
       return expiredRes;
     }
 
-    if (accessToken && !headers.has("Authorization")) {
+    if (accessToken) {
       headers.set("Authorization", `Bearer ${accessToken}`);
     }
 
     let bodyToSend: BodyInit | undefined;
-    if (req.method !== "GET" && req.method !== "HEAD") {
-      const contentType = req.headers.get("content-type") || "";
-      if (path === "auth/refresh-token" && contentType.includes("application/json")) {
-        const raw = await req.text();
-        let json: Record<string, unknown> = {};
-        try {
-          json = raw ? JSON.parse(raw) : {};
-        } catch {
-          json = {};
+    if (method !== "GET" && method !== "HEAD") {
+      if (isMultipart) {
+        bodyToSend = rawBody;
+      } else if (pathOnly === "auth/refresh-token") {
+        const payloadObj =
+          typeof jsonPayload === "object" && jsonPayload !== null
+            ? { ...(jsonPayload as Record<string, unknown>) }
+            : {};
+        if (!payloadObj.refreshToken && refreshToken) {
+          payloadObj.refreshToken = refreshToken;
         }
-        if (!json.refreshToken && refreshToken) {
-          json.refreshToken = refreshToken;
-        }
-        if (!json.refreshToken) {
+        if (!payloadObj.refreshToken) {
           const noTokenRes = NextResponse.json(
             {
               success: false,
@@ -98,23 +165,24 @@ async function handleProxy(req: NextRequest) {
           clearAuthCookies(noTokenRes, isProd);
           return noTokenRes;
         }
-        bodyToSend = JSON.stringify(json);
-      } else {
-        bodyToSend = await req.arrayBuffer();
+        bodyToSend = JSON.stringify(payloadObj);
+      } else if (jsonPayload !== undefined) {
+        bodyToSend = JSON.stringify(jsonPayload);
       }
     }
 
     const backendRes = await fetch(targetUrl.toString(), {
-      method: req.method,
+      method,
       headers,
       body: bodyToSend,
       redirect: "manual",
     });
 
-    const responseHeaders = new Headers(backendRes.headers);
-    responseHeaders.delete("content-length");
-    responseHeaders.delete("content-encoding");
-    responseHeaders.delete("set-cookie");
+    const responseHeaders = new Headers();
+    const resContentType = backendRes.headers.get("content-type");
+    if (resContentType) {
+      responseHeaders.set("content-type", resContentType);
+    }
 
     const text = await backendRes.text();
     let parsed: Record<string, any> | null = null;
@@ -126,10 +194,10 @@ async function handleProxy(req: NextRequest) {
 
     // Enforce Admin role on login and profile checks
     const isNonAdminLogin =
-      path === "auth/login" && backendRes.ok && parsed?.data?.user?.role !== "admin";
+      pathOnly === "auth/login" && backendRes.ok && parsed?.data?.user?.role !== "admin";
     const profileRole = parsed?.data?.user?.role ?? parsed?.data?.role;
     const isNonAdminProfile =
-      path === "user/me" && backendRes.ok && profileRole !== "admin";
+      pathOnly === "user/me" && backendRes.ok && profileRole !== "admin";
 
     if (isNonAdminLogin || isNonAdminProfile) {
       const forbiddenRes = NextResponse.json(
@@ -144,26 +212,35 @@ async function handleProxy(req: NextRequest) {
       return forbiddenRes;
     }
 
-    const nextRes = new NextResponse(text, {
+    const newAccessToken = parsed?.data?.accessToken as string | undefined;
+    const newRefreshToken = parsed?.data?.refreshToken as string | undefined;
+
+    // Strip raw JWT tokens from JSON response so they never appear in browser Network tab
+    let responseBody = text;
+    if (parsed?.data && (newAccessToken || newRefreshToken)) {
+      const sanitizedData = { ...parsed.data };
+      delete sanitizedData.accessToken;
+      delete sanitizedData.refreshToken;
+      responseBody = JSON.stringify({ ...parsed, data: sanitizedData });
+    }
+
+    const nextRes = new NextResponse(responseBody, {
       status: backendRes.status,
       statusText: backendRes.statusText,
       headers: responseHeaders,
     });
 
     const isLogout =
-      path.startsWith("auth/logout") ||
+      pathOnly.startsWith("auth/logout") ||
       (backendRes.status === 403 && parsed?.errorCode === "ACCOUNT_DISABLED");
 
     if (isLogout) {
       clearAuthCookies(nextRes, isProd);
     }
 
-    const newAccessToken = parsed?.data?.accessToken;
-    const newRefreshToken = parsed?.data?.refreshToken;
-
     if (newAccessToken) {
       const remainingAccessSeconds =
-        path === "auth/login" || !sessionExp
+        pathOnly === "auth/login" || !sessionExp
           ? SESSION_SECONDS
           : Math.max(1, Math.floor((sessionExp - Date.now()) / 1000));
       nextRes.cookies.set(ACCESS_COOKIE, newAccessToken, {
@@ -177,7 +254,7 @@ async function handleProxy(req: NextRequest) {
 
     if (newRefreshToken) {
       const remainingSeconds =
-        path === "auth/login" || !sessionExp
+        pathOnly === "auth/login" || !sessionExp
           ? SESSION_SECONDS
           : Math.max(1, Math.floor((sessionExp - Date.now()) / 1000));
 
@@ -189,7 +266,7 @@ async function handleProxy(req: NextRequest) {
         maxAge: remainingSeconds,
       });
 
-      if (path === "auth/login" || !sessionExp) {
+      if (pathOnly === "auth/login" || !sessionExp) {
         const expTimestamp = Date.now() + SESSION_SECONDS * 1000;
         nextRes.cookies.set(EXPIRY_COOKIE, String(expTimestamp), {
           httpOnly: true,
@@ -203,7 +280,7 @@ async function handleProxy(req: NextRequest) {
 
     return nextRes;
   } catch (error) {
-    console.error("API proxy error:", error);
+    console.error("Gateway proxy error:", error);
     return NextResponse.json(
       {
         success: false,
@@ -213,20 +290,4 @@ async function handleProxy(req: NextRequest) {
       { status: 502 },
     );
   }
-}
-
-export async function GET(req: NextRequest) {
-  return handleProxy(req);
-}
-export async function POST(req: NextRequest) {
-  return handleProxy(req);
-}
-export async function PUT(req: NextRequest) {
-  return handleProxy(req);
-}
-export async function PATCH(req: NextRequest) {
-  return handleProxy(req);
-}
-export async function DELETE(req: NextRequest) {
-  return handleProxy(req);
 }
